@@ -1,0 +1,9 @@
+{
+  "source": "goldwick",
+  "symbol": "{{ticker}}",
+  "price": {{close}},
+  "timeframe": "{{interval}}",
+  "sent_at": "{{timenow}}",
+  "signal": "TEST_ONLY",
+  "strategy": "EMA5_RSI_HIDDEN_DIVERGENCE"
+}
