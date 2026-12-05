@@ -4,34 +4,51 @@ A separate, demo-first integration project for Goldwick alerts and BlackBull cTr
 
 ## Current status
 
-**Planning and safety scaffold only — no live order execution is implemented.** This repository is separate from ICT Baba / ICT Scanner.
+**Signal-validation engine added; no webhook server or broker order execution is deployed.** This repository is separate from ICT Baba / ICT Scanner.
 
-- Charting/signal source: Goldwick
-- Intended broker terminal: BlackBull cTrader Demo
-- Strategy under evaluation: EMA 5 + RSI + Hidden Divergence
-- First stage: validate alerts and signal payloads; no orders
-- Later stage: cTrader demo execution only, after the signal rules and connection method are verified
+- Strategy: EMA 5 + RSI 14 + Hidden Divergence
+- Timeframe: 15-minute candles
+- Pivot: 2 candles left + 2 candles right
+- BUY: hidden bullish divergence at a confirmed price-low pivot, then the confirming candle closes bullish and above EMA 5
+- SELL: hidden bearish divergence at a confirmed price-high pivot, then the confirming candle closes bearish and below EMA 5
+- Stop reference: confirmed divergence swing; take-profit planning reference: 3R
+- Output is a signal only. It does not place orders.
 
-## Important architecture facts
+## Run the signal engine
 
-1. Goldwick can send JSON webhook alerts to a public HTTPS URL. It does not itself place broker orders.
-2. A GitHub repository or GitHub Pages site cannot receive and process incoming webhooks as a continuously running server.
-3. cTrader Open API supports trading, but requires an approved application and the user's OAuth authorization. Never put the cTrader client secret or access/refresh tokens in this public repository.
-4. cTrader Cloud can run cBots independently of the phone. On demo accounts, cTrader currently documents a maximum 7-day runtime per cloud instance; it must then be restarted. Do not describe this as guaranteed uninterrupted 24/7 demo operation.
+The engine uses only Python's standard library. Send chronological, CLOSED OHLC candles as JSON:
+
+```json
+{
+  "symbol": "XAUUSD",
+  "candles": [
+    {"time": "2026-12-05T10:00:00Z", "open": 4200, "high": 4205, "low": 4198, "close": 4203}
+  ]
+}
+```
+
+At least 40 candles are required. Save the full payload as `input.json`, then run:
+
+```bash
+python signal_engine.py < input.json
+python -m unittest discover -v
+```
+
+A signal is emitted only on the candle that confirms the latest pivot (the second candle to its right). This prevents using an unconfirmed swing or repeatedly emitting the same pivot signal. The RSI value is sampled at each price pivot. RSI divergence thresholds such as overbought/oversold are not added because they were not part of the agreed rules.
+
+## Important limits
+
+1. This is a signal calculator, not a live trading bot.
+2. It assumes the input candles are closed, chronological, and all from the selected 15-minute chart.
+3. The Goldwick alert must provide candle history to this engine; a single alert JSON does not contain enough OHLC history to calculate RSI/divergence.
+4. No live HTTPS webhook receiver has been deployed. GitHub Pages/repository cannot run a continuously listening webhook server.
+5. No cTrader credentials or broker connection are included. Never commit secrets.
+6. Test on historical data and BlackBull demo before considering any order execution. No profit is guaranteed.
 
 ## Files
 
-- docs/INTEGRATION_PLAN.md — verified architecture and staged build plan
-- examples/goldwick-alert.json — safe sample payload (not a real alert)
-- SECURITY.md — secret-handling rules
-
-## Before enabling any trade
-
-We must confirm the exact EMA/RSI/hidden-divergence rules, symbol mapping (Goldwick vs BlackBull), timeframe, position sizing, stop-loss/take-profit, and duplicate protection. The first working version must be demo-only and must not contain a live-trading switch by default.
-
-## Official references
-
-- [Goldwick](https://goldwick.app/)
-- [cTrader Open API](https://help.ctrader.com/open-api/)
-- [cTrader Cloud features](https://help.ctrader.com/ctrader-algo/documentation/cloud-features/)
-- [cTrader Open API application registration](https://help.ctrader.com/open-api/api-application/)
+- `signal_engine.py` — EMA/RSI and hidden-divergence validation
+- `test_signal_engine.py` — unit tests
+- `.github/workflows/tests.yml` — automatic tests on GitHub
+- `docs/INTEGRATION_PLAN.md` — integration stages and platform limitations
+- `SECURITY.md` — secret-handling rules
