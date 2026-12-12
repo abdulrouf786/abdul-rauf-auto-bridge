@@ -304,7 +304,7 @@ namespace cAlgo.Robots
                 Print("Order error {0}: {1}", pair, result.Error);
         }
 
-        // One lightweight M1 confirmation is enough: liquidity sweep OR FVG OR MSS.
+        // One lightweight M1 confirmation is enough: liquidity sweep OR FVG OR MSS OR OB displacement.
         private TradeType? M1Signal(Bars b)
         {
             Bar a = b.Last(1);
@@ -326,8 +326,13 @@ namespace cAlgo.Robots
             bool buyMss = a.Close > swingHigh && a.Close > a.Open;
             bool sellMss = a.Close < swingLow && a.Close < a.Open;
 
-            bool buy = buySweep || buyFvg || buyMss;
-            bool sell = sellSweep || sellFvg || sellMss;
+            // Simple order-block displacement: the latest closed candle closes
+            // through the full range of the immediately preceding opposite candle.
+            bool buyOb = p.Close < p.Open && a.Close > p.High;
+            bool sellOb = p.Close > p.Open && a.Close < p.Low;
+
+            bool buy = buySweep || buyFvg || buyMss || buyOb;
+            bool sell = sellSweep || sellFvg || sellMss || sellOb;
             if (buy && !sell) return TradeType.Buy;
             if (sell && !buy) return TradeType.Sell;
             return null; // conflicting signals = no trade
