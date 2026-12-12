@@ -1,5 +1,5 @@
 // Abdul Rauf News Trading Bot - separate demo-only cBot.
-// Does not modify ICT Baba Scanner. ShowMyTrades free calendar, no API key.
+// Does not modify ICT Baba Scanner. Forex Factory weekly JSON export.
 // M1 entries only, 5 min before / 15 min after eligible news.
 // High impact (RED) blocked; medium/low (ORANGE/YELLOW) allowed.
 // No valid calendar feed or no eligible news = no trades.
@@ -7,6 +7,8 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Globalization;
+using System.Text.Json;
 using cAlgo.API;
 using cAlgo.API.Internals;
 
@@ -30,15 +32,13 @@ namespace cAlgo.Robots
         [Parameter("One position per symbol", DefaultValue = true)]
         public bool OnePositionPerSymbol { get; set; }
 
-        private const string CalendarSocket = "ws://showmytrades.com:25345/";
+        private const string CalendarUrl = "https://nfs.faireconomy.media/ff_calendar_thisweek.json";
         private const string BotLabel = "AR-NEWS-M1-DEMO";
         private static readonly DateTime Epoch = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
         private readonly List<NewsEvent> _events = new List<NewsEvent>();
         private readonly Dictionary<string, Bars> _bars = new Dictionary<string, Bars>();
         private readonly Dictionary<string, DateTime> _lastBar = new Dictionary<string, DateTime>();
-        private WebSocketClient _ws;
         private bool _calendarReady;
-        private bool _received;
         private DateTime _nextCalendarRefresh;
 
         private class NewsEvent
@@ -101,139 +101,81 @@ namespace cAlgo.Robots
 
         protected override void OnStop()
         {
-            CloseSocket();
+            // No persistent network connection to close.
         }
 
         private void DownloadCalendar()
         {
+            _calendarReady = false;
             _nextCalendarRefresh = Server.TimeInUtc.AddMinutes(15);
-            try
-            {
-                CloseSocket();
-                _received = false;
-                _ws = new WebSocketClient(new WebSocketClientOptions { Timeout = TimeSpan.FromSeconds(15) });
-                _ws.Connected += OnConnected;
-                _ws.TextReceived += OnText;
-                _ws.Disconnected += OnDisconnected;
-                _ws.Connect(new Uri(CalendarSocket));
-            }
-            catch (Exception ex)
-            {
-                _calendarReady = false;
-                Print("Calendar connection failed; trading disabled: {0}", ex.Message);
-            }
-        }
-
-        private void OnConnected(WebSocketClientConnectedEventArgs args)
-        {
-            try
-            {
-                _ws.Send("currency=USD,EUR,GBP,JPY,AUD,CAD,CHF&impact=all&days=2&format=csv");
-            }
-            catch (Exception ex)
-            {
-                _calendarReady = false;
-                Print("Calendar request failed: {0}", ex.Message);
-            }
-        }
-
-        private void OnText(WebSocketClientTextReceivedEventArgs args)
-        {
-            _received = true;
-            if (string.IsNullOrEmpty(args.Text) || args.Text.StartsWith("Error:", StringComparison.OrdinalIgnoreCase))
-            {
-                _calendarReady = false;
-                Print("Calendar error; trading disabled: {0}", args.Text);
-                CloseSocket();
-                return;
-            }
 
             try
             {
-                List<NewsEvent> fresh = ParseCsv(args.Text);
+                // Forex Factory's public weekly JSON export. cTrader documents
+                // Http.Get for Desktop/CLI; cTrader Cloud does not support HTTP requests.
+                var response = Http.Get(CalendarUrl);
+                if (!response.IsSuccessful || string.IsNullOrWhiteSpace(response.Body))
+                {
+                    Print("Forex Factory calendar request failed (HTTP {0}); trading disabled.", response.StatusCode);
+                    return;
+                }
+
+                List<NewsEvent> fresh = ParseForexFactoryJson(response.Body);
                 _events.Clear();
                 _events.AddRange(fresh);
                 _calendarReady = true;
-                Print("Calendar updated: {0} eligible YELLOW/ORANGE events loaded.", _events.Count);
+                Print("Forex Factory calendar loaded: {0} YELLOW/ORANGE events. RED/high impact blocked.", _events.Count);
             }
             catch (Exception ex)
             {
                 _calendarReady = false;
-                Print("Calendar parse failed; trading disabled: {0}", ex.Message);
-            }
-            CloseSocket();
-        }
-
-        private void OnDisconnected(WebSocketClientDisconnectEventArgs args)
-        {
-            if (!_received)
-            {
-                _calendarReady = false;
-                Print("Calendar disconnected without data; trading disabled.");
+                Print("Forex Factory calendar error; trading disabled: {0}", ex.Message);
             }
         }
 
-        private List<NewsEvent> ParseCsv(string csv)
+        private List<NewsEvent> ParseForexFactoryJson(string json)
         {
             List<NewsEvent> parsed = new List<NewsEvent>();
-            bool header = false;
-            bool serverClock = false;
-
-            foreach (string raw in csv.Split('\n'))
+            using (JsonDocument doc = JsonDocument.Parse(json))
             {
-                string line = raw.TrimEnd('\r').Trim();
-                if (line.Length == 0)
-                    continue;
-                if (line.StartsWith("ts,", StringComparison.OrdinalIgnoreCase))
+                if (doc.RootElement.ValueKind != JsonValueKind.Array)
+                    throw new Exception("Forex Factory response is not a JSON array.");
+
+                foreach (JsonElement item in doc.RootElement.EnumerateArray())
                 {
-                    header = true;
-                    continue;
+                    string currency = JsonString(item, "country").ToUpperInvariant();
+                    string impact = JsonString(item, "impact").ToLowerInvariant();
+                    string title = JsonString(item, "title");
+                    string dateText = JsonString(item, "date");
+
+                    // RED/high-impact events are deliberately excluded.
+                    // Only ORANGE/medium and YELLOW/low are eligible.
+                    if ((impact != "medium" && impact != "low") || !SupportedCurrency(currency))
+                        continue;
+
+                    DateTimeOffset eventTime;
+                    if (!DateTimeOffset.TryParse(dateText, CultureInfo.InvariantCulture,
+                        DateTimeStyles.AssumeUniversal, out eventTime))
+                        continue;
+
+                    parsed.Add(new NewsEvent
+                    {
+                        Utc = eventTime.UtcDateTime,
+                        Currency = currency,
+                        Impact = impact,
+                        Title = title
+                    });
                 }
-                if (line.StartsWith("# server_time=", StringComparison.Ordinal))
-                {
-                    serverClock = true;
-                    continue;
-                }
-
-                string[] f = line.Split(',');
-                if (f.Length < 8)
-                    continue;
-                long unix;
-                if (!long.TryParse(f[0], out unix) || unix <= 0)
-                    continue;
-
-                string currency = f[2].Trim().ToUpperInvariant();
-                string impact = f[3].Trim().ToLowerInvariant();
-                if ((impact != "medium" && impact != "low") || !SupportedCurrency(currency))
-                    continue; // high=RED and all unknown/holiday levels are blocked
-
-                parsed.Add(new NewsEvent
-                {
-                    Utc = Epoch.AddSeconds(unix),
-                    Currency = currency,
-                    Impact = impact,
-                    Title = TitleAfterSevenCommas(line)
-                });
             }
-
-            if (!header || !serverClock)
-                throw new Exception("CSV header or server clock marker missing.");
             return parsed;
         }
 
-        private static string TitleAfterSevenCommas(string line)
+        private static string JsonString(JsonElement item, string property)
         {
-            int pos = -1;
-            for (int i = 0; i < 7; i++)
-            {
-                pos = line.IndexOf(',', pos + 1);
-                if (pos < 0)
-                    return "";
-            }
-            string title = line.Substring(pos + 1).Trim();
-            if (title.Length >= 2 && title[0] == '"' && title[title.Length - 1] == '"')
-                title = title.Substring(1, title.Length - 2).Replace("\"\"", "\"");
-            return title;
+            JsonElement value;
+            return item.TryGetProperty(property, out value) && value.ValueKind == JsonValueKind.String
+                ? value.GetString() ?? ""
+                : "";
         }
 
         private static bool SupportedCurrency(string c)
