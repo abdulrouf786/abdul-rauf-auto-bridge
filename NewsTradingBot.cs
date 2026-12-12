@@ -281,27 +281,5 @@ namespace cAlgo.Robots
             return null; // conflicting signals = no trade
         }
 
-        private void CloseSocket()
-        {
-            WebSocketClient socket = _ws;
-            _ws = null;
-            if (socket == null)
-                return;
-            try
-            {
-                socket.Connected -= OnConnected;
-                socket.TextReceived -= OnText;
-                socket.Disconnected -= OnDisconnected;
-            }
-            catch { }
-            try
-            {
-                if (socket.State == WebSocketClientState.Open)
-                    socket.Close(WebSocketClientCloseStatus.NormalClosure, "calendar response received");
-            }
-            catch { }
-            try { socket.Dispose(); }
-            catch { }
-        }
     }
 }
