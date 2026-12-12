@@ -1,12 +1,8 @@
-// Abdul Rauf News Trading Bot
-// Separate cBot source. Does not modify ICT Baba Scanner.
-// Calendar: ShowMyTrades public economic calendar (free, no API key).
-// DEMO ONLY: the bot stops itself on a live account.
-//
-// Attach to any chart in cTrader. It scans the six configured FX symbols
-// using M1 bars. Entries are allowed only from 5 minutes before to
-// 15 minutes after a YELLOW/ORANGE (low/medium) event.
-// RED (high) events are ignored. No valid news feed = no trades.
+// Abdul Rauf News Trading Bot - separate demo-only cBot.
+// Does not modify ICT Baba Scanner. ShowMyTrades free calendar, no API key.
+// M1 entries only, 5 min before / 15 min after eligible news.
+// High impact (RED) blocked; medium/low (ORANGE/YELLOW) allowed.
+// No valid calendar feed or no eligible news = no trades.
 
 using System;
 using System.Collections.Generic;
@@ -18,41 +14,35 @@ namespace cAlgo.Robots
     [Robot(TimeZone = TimeZones.UTC, AccessRights = AccessRights.None)]
     public class AbdulRaufNewsTradingBot : Robot
     {
-        [Parameter("Symbols (comma separated)", DefaultValue = "EURUSD,GBPUSD,USDJPY,AUDUSD,USDCAD,USDCHF")]
+        [Parameter("Symbols", DefaultValue = "EURUSD,GBPUSD,USDJPY,AUDUSD,USDCAD,USDCHF")]
         public string SymbolsToScan { get; set; }
-
         [Parameter("Volume (units)", DefaultValue = 1000, MinValue = 1)]
         public int VolumeInUnits { get; set; }
-
         [Parameter("News minutes before", DefaultValue = 5, MinValue = 0)]
         public int MinutesBefore { get; set; }
-
         [Parameter("News minutes after", DefaultValue = 15, MinValue = 0)]
         public int MinutesAfter { get; set; }
-
         [Parameter("SL (cTrader points)", DefaultValue = 20, MinValue = 1)]
         public double StopLossPoints { get; set; }
-
         [Parameter("TP (cTrader points)", DefaultValue = 80, MinValue = 1)]
         public double TakeProfitPoints { get; set; }
-
         [Parameter("One position per symbol", DefaultValue = true)]
         public bool OnePositionPerSymbol { get; set; }
 
         private const string CalendarSocket = "ws://showmytrades.com:25345/";
         private const string BotLabel = "AR-NEWS-M1-DEMO";
-        private static readonly DateTime UnixEpoch = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
-
+        private static readonly DateTime Epoch = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
         private readonly List<NewsEvent> _events = new List<NewsEvent>();
-        private readonly Dictionary<string, Bars> _barsBySymbol = new Dictionary<string, Bars>();
-        private readonly Dictionary<string, DateTime> _lastProcessedBar = new Dictionary<string, DateTime>();
-        private WebSocketClient _socket;
+        private readonly Dictionary<string, Bars> _bars = new Dictionary<string, Bars>();
+        private readonly Dictionary<string, DateTime> _lastBar = new Dictionary<string, DateTime>();
+        private WebSocketClient _ws;
         private bool _calendarReady;
-        private bool _socketReceived;
+        private bool _received;
+        private DateTime _nextCalendarRefresh;
 
         private class NewsEvent
         {
-            public DateTime TimeUtc;
+            public DateTime Utc;
             public string Currency;
             public string Impact;
             public string Title;
@@ -62,29 +52,25 @@ namespace cAlgo.Robots
         {
             if (Account.IsLive)
             {
-                Print("SAFETY STOP: this cBot is DEMO-ONLY. Attach it to a demo account.");
+                Print("SAFETY STOP: DEMO ONLY. This cBot will not run on a live account.");
                 Stop();
                 return;
             }
 
-            string[] names = SymbolsToScan.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries);
-            foreach (string raw in names)
+            foreach (string raw in SymbolsToScan.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries))
             {
                 string name = raw.Trim().ToUpperInvariant();
-                Symbol symbol = Symbols.GetSymbol(name);
-                if (symbol == null)
+                if (Symbols.GetSymbol(name) == null)
                 {
-                    Print("Symbol not found: {0}. Check your broker's exact symbol name.", name);
+                    Print("Symbol not found: {0}. Use your broker's exact symbol name.", name);
                     continue;
                 }
-
-                Bars bars = MarketData.GetBars(TimeFrame.Minute, name);
-                _barsBySymbol[name] = bars;
-                _lastProcessedBar[name] = DateTime.MinValue;
-                Print("M1 scan enabled: {0}", name);
+                _bars[name] = MarketData.GetBars(TimeFrame.Minute, name);
+                _lastBar[name] = DateTime.MinValue;
+                Print("M1 enabled: {0}", name);
             }
 
-            if (_barsBySymbol.Count == 0)
+            if (_bars.Count == 0)
             {
                 Print("No valid symbols. Bot stopped.");
                 Stop();
@@ -93,17 +79,23 @@ namespace cAlgo.Robots
 
             DownloadCalendar();
             Timer.Start(TimeSpan.FromSeconds(5));
-            Print("News bot started in DEMO mode. Waiting for a valid calendar response.");
+            Print("DEMO news bot started. Waiting for calendar data.");
         }
 
         protected override void OnTimer()
         {
-            // Fail closed: no calendar response means no trading.
-            if (!_calendarReady)
+            if (Server.TimeInUtc >= _nextCalendarRefresh)
+            {
+                _calendarReady = false;
+                DownloadCalendar();
                 return;
+            }
 
-            foreach (KeyValuePair<string, Bars> item in _barsBySymbol)
-                ScanSymbol(item.Key, item.Value);
+            if (!_calendarReady)
+                return; // fail closed
+
+            foreach (KeyValuePair<string, Bars> item in _bars)
+                Scan(item.Key, item.Value);
         }
 
         protected override void OnStop()
@@ -113,284 +105,254 @@ namespace cAlgo.Robots
 
         private void DownloadCalendar()
         {
+            _nextCalendarRefresh = Server.TimeInUtc.AddMinutes(15);
             try
             {
                 CloseSocket();
-                _socketReceived = false;
-                _socket = new WebSocketClient(new WebSocketClientOptions { Timeout = TimeSpan.FromSeconds(15) });
-                _socket.Connected += OnSocketConnected;
-                _socket.TextReceived += OnSocketText;
-                _socket.Disconnected += OnSocketDisconnected;
-                _socket.Connect(new Uri(CalendarSocket));
+                _received = false;
+                _ws = new WebSocketClient(new WebSocketClientOptions { Timeout = TimeSpan.FromSeconds(15) });
+                _ws.Connected += OnConnected;
+                _ws.TextReceived += OnText;
+                _ws.Disconnected += OnDisconnected;
+                _ws.Connect(new Uri(CalendarSocket));
             }
             catch (Exception ex)
             {
                 _calendarReady = false;
-                Print("Calendar connection failed. Trading disabled: {0}", ex.Message);
+                Print("Calendar connection failed; trading disabled: {0}", ex.Message);
             }
         }
 
-        private void OnSocketConnected(WebSocketClientConnectedEventArgs args)
+        private void OnConnected(WebSocketClientConnectedEventArgs args)
         {
             try
             {
-                // all = request every impact level; high is explicitly filtered out below.
-                _socket.Send("currency=USD,EUR,GBP,JPY,AUD,CAD,CHF&impact=all&days=2&format=csv");
+                _ws.Send("currency=USD,EUR,GBP,JPY,AUD,CAD,CHF&impact=all&days=2&format=csv");
             }
             catch (Exception ex)
             {
                 _calendarReady = false;
-                Print("Calendar request failed. Trading disabled: {0}", ex.Message);
+                Print("Calendar request failed: {0}", ex.Message);
             }
         }
 
-        private void OnSocketText(WebSocketClientTextReceivedEventArgs args)
+        private void OnText(WebSocketClientTextReceivedEventArgs args)
         {
-            _socketReceived = true;
-            if (args.Text == null || args.Text.StartsWith("Error:", StringComparison.OrdinalIgnoreCase))
+            _received = true;
+            if (string.IsNullOrEmpty(args.Text) || args.Text.StartsWith("Error:", StringComparison.OrdinalIgnoreCase))
             {
                 _calendarReady = false;
-                Print("Calendar returned an error. Trading disabled: {0}", args.Text);
+                Print("Calendar error; trading disabled: {0}", args.Text);
                 CloseSocket();
                 return;
             }
 
             try
             {
-                List<NewsEvent> parsed = ParseCalendar(args.Text);
-                // A successful but empty calendar is valid: it means there is no news window.
+                List<NewsEvent> fresh = ParseCsv(args.Text);
                 _events.Clear();
-                _events.AddRange(parsed);
+                _events.AddRange(fresh);
                 _calendarReady = true;
-                Print("ShowMyTrades calendar loaded: {0} events. High impact is blocked; medium/low allowed.", _events.Count);
+                Print("Calendar updated: {0} eligible YELLOW/ORANGE events loaded.", _events.Count);
             }
             catch (Exception ex)
             {
                 _calendarReady = false;
-                Print("Calendar parsing failed. Trading disabled: {0}", ex.Message);
+                Print("Calendar parse failed; trading disabled: {0}", ex.Message);
             }
-
             CloseSocket();
         }
 
-        private void OnSocketDisconnected(WebSocketClientDisconnectEventArgs args)
+        private void OnDisconnected(WebSocketClientDisconnectEventArgs args)
         {
-            if (!_socketReceived)
+            if (!_received)
             {
                 _calendarReady = false;
-                Print("Calendar socket disconnected without data. Trading disabled until next successful refresh.");
+                Print("Calendar disconnected without data; trading disabled.");
             }
         }
 
-        private List<NewsEvent> ParseCalendar(string csv)
+        private List<NewsEvent> ParseCsv(string csv)
         {
-            List<NewsEvent> result = new List<NewsEvent>();
-            bool sawHeader = false;
-            bool sawServerClock = false;
+            List<NewsEvent> parsed = new List<NewsEvent>();
+            bool header = false;
+            bool serverClock = false;
 
             foreach (string raw in csv.Split('\n'))
             {
                 string line = raw.TrimEnd('\r').Trim();
                 if (line.Length == 0)
                     continue;
-
                 if (line.StartsWith("ts,", StringComparison.OrdinalIgnoreCase))
                 {
-                    sawHeader = true;
+                    header = true;
                     continue;
                 }
-
                 if (line.StartsWith("# server_time=", StringComparison.Ordinal))
                 {
-                    sawServerClock = true;
+                    serverClock = true;
                     continue;
                 }
 
-                string[] fields = line.Split(',');
-                if (fields.Length < 8)
+                string[] f = line.Split(',');
+                if (f.Length < 8)
                     continue;
-
                 long unix;
-                if (!long.TryParse(fields[0], out unix) || unix <= 0)
+                if (!long.TryParse(f[0], out unix) || unix <= 0)
                     continue;
 
-                string currency = fields[2].Trim().ToUpperInvariant();
-                string impact = fields[3].Trim().ToLowerInvariant();
-                if (impact != "medium" && impact != "low")
-                    continue; // high = RED (blocked); holidays/unknown blocked too.
+                string currency = f[2].Trim().ToUpperInvariant();
+                string impact = f[3].Trim().ToLowerInvariant();
+                if ((impact != "medium" && impact != "low") || !SupportedCurrency(currency))
+                    continue; // high=RED and all unknown/holiday levels are blocked
 
-                if (!IsSupportedCurrency(currency))
-                    continue;
-
-                string title = TitleAfterSevenCommas(line);
-                result.Add(new NewsEvent
+                parsed.Add(new NewsEvent
                 {
-                    TimeUtc = UnixEpoch.AddSeconds(unix),
+                    Utc = Epoch.AddSeconds(unix),
                     Currency = currency,
                     Impact = impact,
-                    Title = title
+                    Title = TitleAfterSevenCommas(line)
                 });
             }
 
-            if (!sawHeader || !sawServerClock)
-                throw new Exception("CSV header or server clock marker missing; feed is not trusted.");
-
-            return result;
+            if (!header || !serverClock)
+                throw new Exception("CSV header or server clock marker missing.");
+            return parsed;
         }
 
         private static string TitleAfterSevenCommas(string line)
         {
-            int position = -1;
+            int pos = -1;
             for (int i = 0; i < 7; i++)
             {
-                position = line.IndexOf(',', position + 1);
-                if (position < 0)
+                pos = line.IndexOf(',', pos + 1);
+                if (pos < 0)
                     return "";
             }
-
-            string title = line.Substring(position + 1).Trim();
+            string title = line.Substring(pos + 1).Trim();
             if (title.Length >= 2 && title[0] == '"' && title[title.Length - 1] == '"')
-                title = title.Substring(1, title.Length - 2).Replace("""", """);
+                title = title.Substring(1, title.Length - 2).Replace("\"\"", "\"");
             return title;
         }
 
-        private static bool IsSupportedCurrency(string currency)
+        private static bool SupportedCurrency(string c)
         {
-            return currency == "USD" || currency == "EUR" || currency == "GBP" ||
-                   currency == "JPY" || currency == "AUD" || currency == "CAD" || currency == "CHF";
+            return c == "USD" || c == "EUR" || c == "GBP" || c == "JPY" ||
+                   c == "AUD" || c == "CAD" || c == "CHF";
         }
 
-        private bool IsEligibleNewsNow(string symbolName, out string reason)
+        private bool IsNewsWindow(string pair, out string reason)
         {
             reason = null;
+            string baseCcy = pair.Substring(0, 3);
+            string quoteCcy = pair.Substring(3, 3);
             DateTime now = Server.TimeInUtc;
-            string baseCurrency = symbolName.Substring(0, 3);
-            string quoteCurrency = symbolName.Substring(3, 3);
 
             foreach (NewsEvent e in _events)
             {
-                if (e.Currency != baseCurrency && e.Currency != quoteCurrency)
+                if (e.Currency != baseCcy && e.Currency != quoteCcy)
                     continue;
-
-                if (now >= e.TimeUtc.AddMinutes(-MinutesBefore) &&
-                    now <= e.TimeUtc.AddMinutes(MinutesAfter))
+                if (now >= e.Utc.AddMinutes(-MinutesBefore) && now <= e.Utc.AddMinutes(MinutesAfter))
                 {
                     reason = e.Currency + " " + e.Impact.ToUpperInvariant() + ": " + e.Title;
                     return true;
                 }
             }
-
             return false;
         }
 
-        private void ScanSymbol(string symbolName, Bars bars)
+        private void Scan(string pair, Bars b)
         {
-            if (bars == null || bars.Count < 8)
+            if (b == null || b.Count < 8)
                 return;
 
-            string newsReason;
-            if (!IsEligibleNewsNow(symbolName, out newsReason))
-                return; // No qualifying YELLOW/ORANGE event = absolutely no trade.
+            string news;
+            if (!IsNewsWindow(pair, out news))
+                return; // absolutely no news, no trade
 
-            DateTime closedBarTime = bars.Last(1).OpenTime;
-            if (_lastProcessedBar[symbolName] == closedBarTime)
+            DateTime closedTime = b.Last(1).OpenTime;
+            if (_lastBar[pair] == closedTime)
+                return;
+            _lastBar[pair] = closedTime;
+
+            if (OnePositionPerSymbol && Positions.Any(p => p.SymbolName == pair && p.Label == BotLabel))
                 return;
 
-            _lastProcessedBar[symbolName] = closedBarTime;
-
-            if (OnePositionPerSymbol && Positions.Any(p => p.SymbolName == symbolName && p.Label == BotLabel))
+            TradeType? side = M1Signal(b);
+            if (!side.HasValue)
                 return;
 
-            TradeType? direction = GetM1Confirmation(bars);
-            if (!direction.HasValue)
-                return;
-
-            Symbol symbol = Symbols.GetSymbol(symbolName);
+            Symbol symbol = Symbols.GetSymbol(pair);
             if (symbol == null)
                 return;
 
-            // cTrader points are represented here as TickSize increments.
-            // Convert point distances to the pip values required by ExecuteMarketOrder.
-            double slPips = (StopLossPoints * symbol.TickSize) / symbol.PipSize;
-            double tpPips = (TakeProfitPoints * symbol.TickSize) / symbol.PipSize;
-
+            // 1 cTrader point = one TickSize increment. Convert point distance to pips.
+            double slPips = StopLossPoints * symbol.TickSize / symbol.PipSize;
+            double tpPips = TakeProfitPoints * symbol.TickSize / symbol.PipSize;
             double volume = symbol.NormalizeVolumeInUnits(VolumeInUnits, RoundingMode.Down);
             if (volume < symbol.VolumeInUnitsMin)
             {
-                Print("{0}: volume below broker minimum; no order.", symbolName);
+                Print("{0}: volume below broker minimum.", pair);
                 return;
             }
 
-            TradeResult trade = ExecuteMarketOrder(direction.Value, symbolName, volume, BotLabel, slPips, tpPips);
-            if (trade.IsSuccessful)
-                Print("DEMO ENTRY {0} {1} | News: {2} | SL {3} points / TP {4} points",
-                    direction.Value, symbolName, newsReason, StopLossPoints, TakeProfitPoints);
+            TradeResult result = ExecuteMarketOrder(side.Value, pair, volume, BotLabel, slPips, tpPips);
+            if (result.IsSuccessful)
+                Print("DEMO {0} {1} | {2} | SL {3} points / TP {4} points",
+                    side.Value, pair, news, StopLossPoints, TakeProfitPoints);
             else
-                Print("Order failed {0}: {1}", symbolName, trade.Error);
+                Print("Order error {0}: {1}", pair, result.Error);
         }
 
-        // M1 confirmation: ANY ONE of liquidity sweep, 3-candle FVG, or short-term MSS.
-        // This is intentionally permissive, not a multi-filter confluence system.
-        private TradeType? GetM1Confirmation(Bars b)
+        // One lightweight M1 confirmation is enough: liquidity sweep OR FVG OR MSS.
+        private TradeType? M1Signal(Bars b)
         {
-            Bar last = b.Last(1);       // most recently closed M1 candle
-            Bar previous = b.Last(2);
-            Bar third = b.Last(3);
-            Bar fourth = b.Last(4);
-            Bar fifth = b.Last(5);
+            Bar a = b.Last(1);
+            Bar p = b.Last(2);
+            Bar q = b.Last(3);
+            Bar r = b.Last(4);
+            Bar s = b.Last(5);
 
-            double priorLow = Math.Min(Math.Min(previous.Low, third.Low), Math.Min(fourth.Low, fifth.Low));
-            double priorHigh = Math.Max(Math.Max(previous.High, third.High), Math.Max(fourth.High, fifth.High));
+            double rangeLow = Math.Min(Math.Min(p.Low, q.Low), Math.Min(r.Low, s.Low));
+            double rangeHigh = Math.Max(Math.Max(p.High, q.High), Math.Max(r.High, s.High));
 
-            // Liquidity sweep: wick beyond recent range, then close back inside.
-            bool bullishSweep = last.Low < priorLow && last.Close > priorLow;
-            bool bearishSweep = last.High > priorHigh && last.Close < priorHigh;
+            bool buySweep = a.Low < rangeLow && a.Close > rangeLow;
+            bool sellSweep = a.High > rangeHigh && a.Close < rangeHigh;
+            bool buyFvg = a.Low > q.High;
+            bool sellFvg = a.High < q.Low;
 
-            // Three-candle fair value gap (simple M1 imbalance).
-            bool bullishFvg = last.Low > third.High;
-            bool bearishFvg = last.High < third.Low;
+            double swingHigh = Math.Max(p.High, Math.Max(q.High, r.High));
+            double swingLow = Math.Min(p.Low, Math.Min(q.Low, r.Low));
+            bool buyMss = a.Close > swingHigh && a.Close > a.Open;
+            bool sellMss = a.Close < swingLow && a.Close < a.Open;
 
-            // Small market-structure shift: close breaks the preceding 3-bar swing.
-            double priorThreeHigh = Math.Max(previous.High, Math.Max(third.High, fourth.High));
-            double priorThreeLow = Math.Min(previous.Low, Math.Min(third.Low, fourth.Low));
-            bool bullishMss = last.Close > priorThreeHigh && last.Close > last.Open;
-            bool bearishMss = last.Close < priorThreeLow && last.Close < last.Open;
-
-            bool buy = bullishSweep || bullishFvg || bullishMss;
-            bool sell = bearishSweep || bearishFvg || bearishMss;
-
-            if (buy && !sell)
-                return TradeType.Buy;
-            if (sell && !buy)
-                return TradeType.Sell;
-
-            // If opposite confirmations collide on the same candle, stay out.
-            return null;
+            bool buy = buySweep || buyFvg || buyMss;
+            bool sell = sellSweep || sellFvg || sellMss;
+            if (buy && !sell) return TradeType.Buy;
+            if (sell && !buy) return TradeType.Sell;
+            return null; // conflicting signals = no trade
         }
 
         private void CloseSocket()
         {
-            WebSocketClient ws = _socket;
-            _socket = null;
-            if (ws == null)
+            WebSocketClient socket = _ws;
+            _ws = null;
+            if (socket == null)
                 return;
-
             try
             {
-                ws.Connected -= OnSocketConnected;
-                ws.TextReceived -= OnSocketText;
-                ws.Disconnected -= OnSocketDisconnected;
+                socket.Connected -= OnConnected;
+                socket.TextReceived -= OnText;
+                socket.Disconnected -= OnDisconnected;
             }
             catch { }
-
             try
             {
-                if (ws.State == WebSocketClientState.Open)
-                    ws.Close(WebSocketClientCloseStatus.NormalClosure, "calendar response received");
+                if (socket.State == WebSocketClientState.Open)
+                    socket.Close(WebSocketClientCloseStatus.NormalClosure, "calendar response received");
             }
             catch { }
-
-            try { ws.Dispose(); }
+            try { socket.Dispose(); }
             catch { }
         }
     }
